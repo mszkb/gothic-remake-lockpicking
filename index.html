@@ -1,0 +1,1026 @@
+<!--
+  Schlösserknacken — Solver, Editor & Visualisierung
+  Inspiriert vom Lockpicking-Minispiel des Gothic Remakes.
+
+  Open Source — MIT License. Copyright (c) 2026.
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software to use, copy, modify, merge, publish and distribute it.
+
+  Eine einzelne, abhängigkeitsfreie HTML-Datei. Einfach im Browser öffnen.
+
+  ── Modell der Mechanik ────────────────────────────────────────────────────
+  • Mehrere Schichten, jede mit 7 Löchern (Position 1..7).
+  • Ziel: jede Schicht steht auf Loch 4 (der rote Stich).
+  • Pro Zug wird EINE aktive Schicht um ein Loch nach links (-1) oder rechts (+1)
+    bewegt. Gekoppelte Schichten werden direkt mitgezogen (keine Kaskade).
+  • Kopplung ist GERICHTET (1→3 bedeutet nicht 3→1) und 1:n
+    (eine Schicht kann mehrere mitziehen). Jede Kante hat ein festes Vorzeichen:
+      "gleich"          → mitgezogene Schicht bewegt sich in dieselbe Richtung
+      "entgegengesetzt" → mitgezogene Schicht bewegt sich in die Gegenrichtung
+  • Ränder blockieren (kein Wrap-around). Würde eine mitgezogene Schicht an den
+    Rand stoßen, ist der GANZE Zug gesperrt – es bewegt sich dann gar nichts
+    (kein Clamping; sonst ließe sich der Rand zum Entkoppeln ausnutzen).
+  • Der Solver findet per Breitensuche (BFS) die kürzeste Zugfolge. Folgt man
+    ihr, knackt man das Schloss fehlerfrei (0 von 3 Fehlern → Dietrich hält).
+-->
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Gothic Remake — Lockpicking</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;600;700&family=EB+Garamond:ital,wght@0,400;0,500;1,400&family=Spline+Sans+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --bg:           #0e0c0a;
+    --bg-2:         #14110d;
+    --panel:        #1b1712;
+    --panel-2:      #221c15;
+    --ink:          #e9ddc6;
+    --ink-dim:      #a6967a;
+    --ink-faint:    #6f6450;
+    --brass:        #c9a227;
+    --brass-deep:   #8a6d1c;
+    --brass-soft:   #e7c75a;
+    --blood:        #b3201e;
+    --blood-soft:   #e0524f;
+    --steel:        #6e7a82;
+    --green:        #5f9e58;
+    --line:         #34291c;
+    --shadow:       0 18px 40px rgba(0,0,0,.55);
+    --r:            14px;
+    --display:      'Cinzel', serif;
+    --body:         'EB Garamond', Georgia, serif;
+    --mono:         'Spline Sans Mono', ui-monospace, monospace;
+  }
+
+  *{ box-sizing:border-box; }
+  html,body{ margin:0; padding:0; }
+  body{
+    background:
+      radial-gradient(1200px 600px at 15% -10%, #1f1a13 0%, transparent 60%),
+      radial-gradient(1000px 700px at 110% 10%, #1a140d 0%, transparent 55%),
+      var(--bg);
+    color:var(--ink);
+    font-family:var(--body);
+    font-size:18px;
+    line-height:1.5;
+    min-height:100vh;
+    -webkit-font-smoothing:antialiased;
+  }
+  /* feiner Grain-Overlay */
+  body::before{
+    content:""; position:fixed; inset:0; pointer-events:none; z-index:1; opacity:.05;
+    background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='120' height='120'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2'/></filter><rect width='100%25' height='100%25' filter='url(%23n)'/></svg>");
+  }
+
+  .wrap{ position:relative; z-index:2; max-width:1280px; margin:0 auto; padding:30px 22px 70px; }
+
+  header.hero{ text-align:center; margin-bottom:26px; position:relative; }
+  header.hero .kicker{
+    font-family:var(--mono); font-size:12px; letter-spacing:.42em; text-transform:uppercase;
+    color:var(--brass); margin-bottom:10px;
+  }
+  header.hero h1{
+    font-family:var(--display); font-weight:700; font-size:clamp(32px,5vw,54px);
+    letter-spacing:.02em; margin:0; line-height:1.04;
+    color:var(--ink);
+    text-shadow:0 2px 0 #000, 0 0 26px rgba(201,162,39,.18);
+  }
+  header.hero h1 span{ color:var(--brass-soft); }
+  .rule{ height:1px; width:140px; margin:18px auto 0;
+    background:linear-gradient(90deg,transparent,var(--brass-deep),transparent); }
+
+  .grid{ display:grid; grid-template-columns:1fr 420px; gap:22px; align-items:start; }
+  @media (max-width: 980px){ .grid{ grid-template-columns:1fr; } }
+
+  .panel{
+    background:linear-gradient(180deg,var(--panel-2),var(--panel));
+    border:1px solid var(--line); border-radius:var(--r);
+    box-shadow:var(--shadow); padding:20px 20px 22px; position:relative;
+  }
+  .panel::after{ /* doppelte Innenkante, „graviert" */
+    content:""; position:absolute; inset:6px; border:1px solid rgba(201,162,39,.10);
+    border-radius:calc(var(--r) - 6px); pointer-events:none;
+  }
+  .panel > *{ position:relative; z-index:1; }
+
+  h2.ph{
+    font-family:var(--display); font-weight:600; font-size:15px; letter-spacing:.18em;
+    text-transform:uppercase; color:var(--brass); margin:0 0 4px;
+    display:flex; align-items:center; gap:10px;
+  }
+  h2.ph .num{ font-family:var(--mono); color:var(--ink-faint); font-size:13px; }
+  .phsub{ color:var(--ink-faint); font-size:14px; margin:0 0 16px; }
+
+  /* ── LOCK ─────────────────────────────────────────── */
+  #lockArea{ display:flex; flex-direction:column; gap:14px; }
+
+  .layer{
+    display:grid; grid-template-columns:64px 1fr auto; align-items:center; gap:14px;
+    background:linear-gradient(180deg,#191510,#120f0b);
+    border:1px solid var(--line); border-radius:12px; padding:12px 14px;
+    transition:border-color .25s, box-shadow .25s, transform .18s;
+  }
+  .layer.active{
+    border-color:var(--brass); box-shadow:0 0 0 1px var(--brass), 0 0 26px rgba(201,162,39,.22);
+  }
+  .layer.pulled{ border-color:var(--steel); box-shadow:0 0 22px rgba(110,122,130,.25); }
+  .layer.solved .track .hole.cur{ background:var(--green); box-shadow:0 0 16px rgba(95,158,88,.6); }
+
+  .layer .lbl{ font-family:var(--display); font-weight:600; font-size:15px; color:var(--ink);
+    display:flex; flex-direction:column; line-height:1.05; }
+  .layer .lbl small{ font-family:var(--mono); font-size:10.5px; letter-spacing:.12em;
+    color:var(--ink-faint); text-transform:uppercase; margin-top:3px; }
+
+  .track{ position:relative; display:flex; justify-content:space-between; align-items:center;
+    padding:10px 12px; background:#0c0a07; border-radius:9px; border:1px solid #2a2014;
+    box-shadow:inset 0 2px 6px rgba(0,0,0,.6); }
+  .track .rail{ position:absolute; left:18px; right:18px; top:50%; height:3px;
+    background:linear-gradient(90deg,#231a10,#3a2c19,#231a10); transform:translateY(-50%); border-radius:3px; }
+  .hole{ position:relative; width:20px; height:20px; border-radius:50%;
+    background:#070605; border:2px solid #2f2415; z-index:2; transition:all .18s; }
+  .hole.target{ border-color:var(--blood);
+    box-shadow:0 0 0 2px rgba(179,32,30,.25), 0 0 12px rgba(179,32,30,.4); }
+  .hole.target::after{ content:""; position:absolute; inset:4px; border-radius:50%;
+    background:radial-gradient(circle,var(--blood-soft),var(--blood)); }
+  .hole.cur{ background:var(--brass); border-color:var(--brass-soft);
+    box-shadow:0 0 14px rgba(201,162,39,.7); transform:scale(1.32); z-index:3; }
+  /* Dietrich-Spitze auf der aktuellen Position */
+  .hole.cur::before{ content:""; position:absolute; left:50%; top:-22px; width:2px; height:20px;
+    background:linear-gradient(180deg,transparent,var(--brass-soft)); transform:translateX(-50%); }
+
+  .layer .ctrls{ display:flex; gap:6px; }
+  .nudge{ width:34px; height:34px; border-radius:8px; border:1px solid var(--line);
+    background:#171209; color:var(--brass-soft); font-size:16px; cursor:pointer;
+    font-family:var(--mono); display:grid; place-items:center; transition:all .15s; }
+  .nudge:hover:not(:disabled){ background:#241a0c; border-color:var(--brass-deep); transform:translateY(-1px); }
+  .nudge:disabled{ opacity:.28; cursor:not-allowed; }
+
+  .couples{ grid-column:2 / 4; display:flex; flex-wrap:wrap; gap:6px; margin-top:2px; }
+  .chip{ font-family:var(--mono); font-size:11px; padding:3px 8px; border-radius:20px;
+    border:1px solid var(--line); color:var(--ink-dim); background:#13100b; }
+  .chip b{ color:var(--brass-soft); }
+  .chip.opp b{ color:var(--steel); }
+  .chip .ar{ color:var(--ink-faint); }
+
+  /* ── STATUS BAR ───────────────────────────────────── */
+  .statusbar{ display:flex; flex-wrap:wrap; gap:10px; margin-top:18px; }
+  .stat{ flex:1; min-width:120px; background:#120f0b; border:1px solid var(--line);
+    border-radius:10px; padding:10px 14px; }
+  .stat .k{ font-family:var(--mono); font-size:10.5px; letter-spacing:.16em; text-transform:uppercase; color:var(--ink-faint); }
+  .stat .v{ font-family:var(--display); font-size:22px; font-weight:600; color:var(--ink); margin-top:2px; }
+  .stat .v.good{ color:var(--green); } .stat .v.warn{ color:var(--blood-soft); }
+
+  /* ── BUTTONS ──────────────────────────────────────── */
+  .btnrow{ display:flex; flex-wrap:wrap; gap:10px; margin-top:16px; }
+  button.btn{ font-family:var(--mono); font-size:13px; letter-spacing:.04em; cursor:pointer;
+    border-radius:10px; padding:11px 16px; border:1px solid var(--line);
+    background:#171209; color:var(--ink); transition:all .15s; display:inline-flex; align-items:center; gap:8px; }
+  button.btn:hover:not(:disabled){ transform:translateY(-1px); border-color:var(--brass-deep); }
+  button.btn:disabled{ opacity:.35; cursor:not-allowed; }
+  button.btn.primary{ background:linear-gradient(180deg,var(--brass),var(--brass-deep));
+    color:#1a1305; border-color:var(--brass-soft); font-weight:600;
+    box-shadow:0 6px 18px rgba(201,162,39,.22); }
+  button.btn.primary:hover:not(:disabled){ box-shadow:0 8px 24px rgba(201,162,39,.35); }
+  button.btn.danger{ color:var(--blood-soft); border-color:#4a201e; }
+  button.btn.ghost{ background:transparent; }
+  /* großer, präsenter Call-to-Action (Editor) */
+  button.btn.big{
+    width:100%; justify-content:center; font-size:16px; font-weight:600;
+    padding:16px 20px; letter-spacing:.08em; text-transform:uppercase;
+    animation:brassPulse 2.6s ease-in-out infinite;
+  }
+  button.btn.big:hover:not(:disabled){ animation-play-state:paused;
+    box-shadow:0 10px 30px rgba(201,162,39,.5); }
+  @keyframes brassPulse{
+    0%,100%{ box-shadow:0 6px 18px rgba(201,162,39,.22); }
+    50%    { box-shadow:0 6px 30px rgba(201,162,39,.5), 0 0 0 1px var(--brass-soft); }
+  }
+
+  /* Sprachumschalter (DE/EN) */
+  .langsw{ position:absolute; top:0; right:0; display:flex; gap:0;
+    border:1px solid var(--line); border-radius:9px; overflow:hidden; }
+  .langsw button{ font-family:var(--mono); font-size:12px; letter-spacing:.08em;
+    padding:7px 12px; border:0; background:#171209; color:var(--ink-faint); cursor:pointer; transition:all .15s; }
+  .langsw button:hover{ color:var(--ink); }
+  .langsw button.sel{ background:var(--brass); color:#1a1305; font-weight:600; }
+
+  /* ── EDITOR ───────────────────────────────────────── */
+  .field{ margin-bottom:16px; }
+  .field > label{ display:block; font-family:var(--mono); font-size:11px; letter-spacing:.14em;
+    text-transform:uppercase; color:var(--ink-faint); margin-bottom:7px; }
+  .counter{ display:flex; align-items:center; gap:0; border:1px solid var(--line); border-radius:9px; overflow:hidden; width:fit-content; }
+  .counter button{ width:40px; height:38px; border:0; background:#171209; color:var(--brass-soft);
+    font-family:var(--mono); font-size:18px; cursor:pointer; }
+  .counter button:hover{ background:#241a0c; }
+  .counter .val{ width:56px; text-align:center; font-family:var(--display); font-size:20px; color:var(--ink); }
+
+  .editrow{ display:grid; grid-template-columns:54px 1fr; gap:10px; align-items:center;
+    padding:8px 0; border-bottom:1px solid #221b12; }
+  .editrow:last-child{ border-bottom:0; }
+  .editrow .name{ font-family:var(--display); font-size:14px; color:var(--ink-dim); }
+  .posset{ display:flex; gap:4px; flex-wrap:wrap; }
+  .posset button{ width:30px; height:30px; border-radius:7px; border:1px solid var(--line);
+    background:#13100b; color:var(--ink-dim); font-family:var(--mono); font-size:12px; cursor:pointer; }
+  .posset button.sel{ background:var(--brass); color:#1a1305; border-color:var(--brass-soft); font-weight:600; }
+  .posset button.tgt{ border-color:var(--blood); }
+
+  /* Coupling builder */
+  .cpbuild{ display:grid; grid-template-columns:1fr 1fr 1fr auto; gap:8px; align-items:end; }
+  @media(max-width:520px){ .cpbuild{ grid-template-columns:1fr 1fr; } }
+  select, .miniinput{ width:100%; font-family:var(--mono); font-size:13px; padding:9px 10px;
+    background:#0e0b07; color:var(--ink); border:1px solid var(--line); border-radius:8px; }
+  .cplist{ margin-top:12px; display:flex; flex-direction:column; gap:6px; }
+  .cpitem{ display:flex; align-items:center; justify-content:space-between; gap:8px;
+    background:#120f0b; border:1px solid var(--line); border-radius:8px; padding:8px 10px;
+    font-family:var(--mono); font-size:13px; }
+  .cpitem .x{ cursor:pointer; color:var(--blood-soft); border:0; background:none; font-size:16px; }
+  .cpitem .desc b{ color:var(--brass-soft); } .cpitem.opp .desc b{ color:var(--steel); }
+  .empty{ color:var(--ink-faint); font-size:13px; font-style:italic; }
+
+  /* ── SOLVER OUTPUT ────────────────────────────────── */
+  .solverbox{ margin-top:16px; }
+  .verdict{ font-family:var(--display); font-size:17px; margin:0 0 12px; padding:11px 14px;
+    border-radius:10px; border:1px solid var(--line); background:#120f0b; }
+  .verdict.ok{ color:var(--green); border-color:#274822; background:#0f1a0e; }
+  .verdict.no{ color:var(--blood-soft); border-color:#4a201e; background:#1a0e0d; }
+  .verdict.idle{ color:var(--ink-dim); }
+  .steps{ display:flex; flex-wrap:wrap; gap:6px; max-height:230px; overflow:auto; padding-right:4px; }
+  .step{ font-family:var(--mono); font-size:12px; padding:6px 9px; border-radius:7px;
+    border:1px solid var(--line); background:#13100b; color:var(--ink-dim); cursor:pointer;
+    white-space:nowrap; transition:all .12s; }
+  .step .i{ color:var(--ink-faint); margin-right:5px; }
+  .step b{ color:var(--brass-soft); }
+  .step.done{ opacity:.4; }
+  .step.now{ border-color:var(--brass); color:var(--ink); background:#241a0c; box-shadow:0 0 12px rgba(201,162,39,.25); }
+
+  .playbar{ display:flex; gap:8px; margin-top:14px; align-items:center; }
+  .playbar .pos{ font-family:var(--mono); font-size:12px; color:var(--ink-faint); margin-left:auto; }
+
+  details.help{ margin-top:18px; border:1px solid var(--line); border-radius:10px; background:#120f0b; }
+  details.help summary{ cursor:pointer; padding:12px 16px; font-family:var(--mono); font-size:13px;
+    color:var(--brass); letter-spacing:.06em; }
+  details.help .body{ padding:0 16px 16px; color:var(--ink-dim); font-size:15px; }
+  details.help .body b{ color:var(--ink); }
+
+  /* ── EDITOR-POPUP (MODAL) ─────────────────────────── */
+  .modal-backdrop{ position:fixed; inset:0; z-index:50; display:none;
+    align-items:flex-start; justify-content:center; padding:42px 18px;
+    background:rgba(6,5,4,.74); backdrop-filter:blur(5px); overflow:auto; }
+  .modal-backdrop.open{ display:flex; animation:fadeIn .18s ease; }
+  .modal{ position:relative; width:100%; max-width:480px;
+    background:linear-gradient(180deg,var(--panel-2),var(--panel));
+    border:1px solid var(--brass-deep); border-radius:var(--r);
+    box-shadow:0 30px 80px rgba(0,0,0,.7), 0 0 0 1px rgba(201,162,39,.12);
+    padding:24px 24px 22px; animation:popIn .22s cubic-bezier(.2,.9,.3,1.25); }
+  .modal::after{ content:""; position:absolute; inset:7px; border:1px solid rgba(201,162,39,.10);
+    border-radius:calc(var(--r) - 7px); pointer-events:none; }
+  .modal > *{ position:relative; z-index:1; }
+  .modal-close{ position:absolute; top:14px; right:14px; z-index:2; width:34px; height:34px;
+    border-radius:8px; border:1px solid var(--line); background:#171209; color:var(--ink-dim);
+    font-family:var(--mono); font-size:15px; cursor:pointer; transition:all .18s; }
+  .modal-close:hover{ color:var(--blood-soft); border-color:#4a201e; transform:rotate(90deg); }
+  @keyframes fadeIn{ from{ opacity:0 } to{ opacity:1 } }
+  @keyframes popIn{ from{ opacity:0; transform:translateY(14px) scale(.97) } to{ opacity:1; transform:none } }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="hero">
+    <div class="langsw" id="langSwitch">
+      <button data-lang="de">DE</button>
+      <button data-lang="en">EN</button>
+    </div>
+    <h1>Gothic Remake <span>—</span> Lockpicking</h1>
+    <div class="rule"></div>
+  </header>
+
+  <div class="grid">
+    <!-- ════════ LINKS: VISUALISIERUNG ════════ -->
+    <section class="panel">
+      <h2 class="ph"><span class="num">I.</span> <span data-i18n="lockTitle">Das Schloss</span></h2>
+      <p class="phsub" data-i18n="lockSub">Goldener Stift = aktuelle Position · roter Ring = Zielloch (4). Probiere die Pfeile, um manuell zu drehen.</p>
+
+      <div id="lockArea"></div>
+
+      <div class="statusbar">
+        <div class="stat">
+          <div class="k" data-i18n="stCorrectLbl">Schichten korrekt</div>
+          <div class="v" id="stCorrect">0 / 0</div>
+        </div>
+        <div class="stat">
+          <div class="k" data-i18n="stMovesLbl">Züge (manuell)</div>
+          <div class="v" id="stMoves">0</div>
+        </div>
+      </div>
+
+      <div class="btnrow">
+        <button class="btn primary big" id="btnEditor" data-i18n="btnEditor">✎ Editor öffnen</button>
+      </div>
+      <div class="btnrow">
+        <button class="btn" id="btnResetPlay" data-i18n="btnReset">↺ Auf Startwerte</button>
+        <button class="btn ghost" id="btnRandom" data-i18n="btnRandom">⚄ Zufallsschloss</button>
+        <button class="btn ghost" id="btnDemo" data-i18n="btnDemo">⚑ Demo laden</button>
+      </div>
+
+      <details class="help">
+        <summary data-i18n="helpSummary">Spielregeln &amp; Modell</summary>
+        <div class="body" data-i18n="helpBody">
+          <p>Jede Schicht hat <b>7 Löcher</b>; Ziel ist Loch&nbsp;4 für <b>alle</b> Schichten. Pro Zug bewegt man <b>eine</b> Schicht um ein Loch. <b>Gekoppelte</b> Schichten werden mitgezogen — bei <i>gleicher</i> Richtung in dieselbe, bei <i>entgegengesetzter</i> in die Gegenrichtung.</p>
+          <p>Die Kopplung ist <b>gerichtet</b> (1→3 heißt nicht 3→1) und <b>1:n</b>. Es gibt <b>keine Kaskade</b>: zieht Schicht&nbsp;1 die Schicht&nbsp;3 mit, lösen <i>deren</i> eigene Kopplungen nicht zusätzlich aus.</p>
+          <p>Ränder <b>blockieren</b> (kein Überlauf). Würde eine mitgezogene Schicht an den Rand stoßen, ist der <b>gesamte Zug gesperrt</b> — es bewegt sich dann gar nichts. So lässt sich der Rand nicht ausnutzen, um Schichten zu entkoppeln.</p>
+        </div>
+      </details>
+    </section>
+
+    <!-- ════════ RECHTS: SOLVER ════════ -->
+    <aside style="display:flex;flex-direction:column;gap:22px;">
+
+      <section class="panel">
+        <h2 class="ph"><span class="num">II.</span> <span data-i18n="solverTitle">Solver</span></h2>
+        <p class="phsub" data-i18n="solverSub">Breitensuche nach der kürzesten fehlerfreien Lösung.</p>
+
+        <button class="btn primary" id="btnSolve" style="width:100%;justify-content:center;" data-i18n="btnSolve">⚙ Lösung berechnen</button>
+
+        <div class="solverbox">
+          <div class="verdict idle" id="verdict">Noch nicht berechnet.</div>
+          <div class="steps" id="steps"></div>
+          <div class="playbar" id="playbar" style="display:none;">
+            <button class="btn" id="pPrev">◀</button>
+            <button class="btn primary" id="pPlay" data-i18n="play">▶ Abspielen</button>
+            <button class="btn" id="pNext">▶▶</button>
+            <span class="pos" id="pPos">0 / 0</span>
+          </div>
+        </div>
+      </section>
+
+    </aside>
+  </div>
+
+  <!-- ════════ EDITOR-POPUP ════════ -->
+  <div class="modal-backdrop" id="editorModal" aria-hidden="true">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="Editor">
+      <button class="modal-close" id="btnEditorClose" title="Schließen (Esc)">✕</button>
+      <h2 class="ph"><span class="num">✎</span> <span data-i18n="editorTitle">Editor</span></h2>
+      <p class="phsub" data-i18n="editorSub">Baue dein eigenes Schloss nach. Änderungen werden sofort übernommen und gespeichert.</p>
+
+      <div class="field">
+        <label data-i18n="layersLbl">Anzahl Schichten</label>
+        <div class="counter">
+          <button id="layMinus">−</button>
+          <div class="val" id="layVal">3</div>
+          <button id="layPlus">+</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label data-i18n="posLbl">Startpositionen (Loch 1–7)</label>
+        <div id="posEditor"></div>
+      </div>
+
+      <div class="field">
+        <label data-i18n="coupleLbl">Kopplung hinzufügen</label>
+        <div class="cpbuild">
+          <div>
+            <select id="cpFrom" title="Quelle"></select>
+          </div>
+          <div>
+            <select id="cpTo" title="Ziel"></select>
+          </div>
+          <div>
+            <select id="cpSign" title="Richtung">
+              <option value="1" data-i18n="signSame">gleich →→</option>
+              <option value="-1" data-i18n="signOpp">entgegen →←</option>
+            </select>
+          </div>
+          <button class="btn primary" id="cpAdd" style="padding:9px 13px;">+</button>
+        </div>
+        <div class="cplist" id="cpList"></div>
+      </div>
+
+      <div class="btnrow">
+        <button class="btn primary" id="btnEditorDone" style="flex:1;justify-content:center;" data-i18n="btnDone">✓ Fertig</button>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<script>
+"use strict";
+/* ════════════════════════════════════════════════════════════════════
+   ZUSTAND
+   - N        : Anzahl Schichten
+   - start[]  : Startpositionen (0-basiert intern, 0..6 → Loch 1..7)
+   - couples[]: { from, to, sign(+1|-1) }  gerichtete Kanten
+   - play[]   : aktuelle (manuelle) Positionen
+════════════════════════════════════════════════════════════════════ */
+const HOLES = 7;          // Löcher pro Schicht
+const TARGET = 3;         // Zielloch 4 → Index 3
+const MAX_LAYERS = 7;
+const MAX_STATES = 2_000_000; // BFS-Sicherheitslimit
+
+/* ════════════════════ I18N (DE/EN) ════════════════════
+   Statische Texte tragen data-i18n="key" im Markup; dynamische Strings
+   laufen über t(key, …args). Werte sind Strings oder Funktionen.        */
+const LANG_KEY = 'schloesserknacken-lang-v1';
+const T = {
+  de: {
+    kicker: 'Dietrich-Werkstatt',
+    lockTitle: 'Das Schloss',
+    lockSub: 'Goldener Stift = aktuelle Position · roter Ring = Zielloch (4). Probiere die Pfeile, um manuell zu drehen.',
+    stCorrectLbl: 'Schichten korrekt',
+    stMovesLbl: 'Züge (manuell)',
+    btnEditor: '✎ Editor öffnen',
+    btnReset: '↺ Auf Startwerte',
+    btnRandom: '⚄ Zufallsschloss',
+    btnDemo: '⚑ Demo laden',
+    helpSummary: 'Spielregeln &amp; Modell',
+    helpBody: `<p>Jede Schicht hat <b>7 Löcher</b>; Ziel ist Loch&nbsp;4 für <b>alle</b> Schichten. Pro Zug bewegt man <b>eine</b> Schicht um ein Loch. <b>Gekoppelte</b> Schichten werden mitgezogen — bei <i>gleicher</i> Richtung in dieselbe, bei <i>entgegengesetzter</i> in die Gegenrichtung.</p>
+      <p>Die Kopplung ist <b>gerichtet</b> (1→3 heißt nicht 3→1) und <b>1:n</b>. Es gibt <b>keine Kaskade</b>: zieht Schicht&nbsp;1 die Schicht&nbsp;3 mit, lösen <i>deren</i> eigene Kopplungen nicht zusätzlich aus.</p>
+      <p>Ränder <b>blockieren</b> (kein Überlauf). Würde eine mitgezogene Schicht an den Rand stoßen, ist der <b>gesamte Zug gesperrt</b> — es bewegt sich dann gar nichts. So lässt sich der Rand nicht ausnutzen, um Schichten zu entkoppeln.</p>`,
+    solverTitle: 'Solver',
+    solverSub: 'Breitensuche nach der kürzesten fehlerfreien Lösung.',
+    btnSolve: '⚙ Lösung berechnen',
+    editorTitle: 'Editor',
+    editorSub: 'Baue dein eigenes Schloss nach. Änderungen werden sofort übernommen und gespeichert.',
+    layersLbl: 'Anzahl Schichten',
+    posLbl: 'Startpositionen (Loch 1–7)',
+    coupleLbl: 'Kopplung hinzufügen',
+    signSame: 'gleich →→',
+    signOpp: 'entgegen →←',
+    btnDone: '✓ Fertig',
+    closeTitle: 'Schließen (Esc)',
+    nudgeLeft: 'nach links',
+    nudgeRight: 'nach rechts',
+    layer: n => `Schicht ${n}`,
+    hole: n => `Loch ${n}`,
+    chip: (to, same) => `zieht <b>S${to}</b> <span class="ar">${same ? '(gleich →→)' : '(entgegen →←)'}</span>`,
+    cpDesc: (from, to, same) => `S${from} → <b>S${to}</b> &nbsp;${same ? '(gleich)' : '(entgegen)'}`,
+    noCouples: 'Noch keine Kopplungen — die Schichten sind unabhängig.',
+    selfCouple: 'Eine Schicht kann sich nicht selbst koppeln.',
+    vIdle: 'Noch nicht berechnet.',
+    vLimit: 'Suchraum zu groß (Limit erreicht). Reduziere Schichten oder Kopplungen.',
+    vNone: 'Keine Lösung — dieses Schloss lässt sich nicht vollständig knacken.',
+    vAlready: 'Schon gelöst — alle Schichten stehen auf Loch 4.',
+    vSolved: (n, ms) => `Gelöst in ${n} Zügen · 0 Fehler · ${ms} ms`,
+    play: '▶ Abspielen',
+    pause: '⏸ Pause',
+    moveLeft: '◀ links',
+    moveRight: '▶ rechts',
+  },
+  en: {
+    kicker: 'Lockpick Workshop',
+    lockTitle: 'The Lock',
+    lockSub: 'Golden pin = current position · red ring = target hole (4). Try the arrows to turn layers manually.',
+    stCorrectLbl: 'Layers correct',
+    stMovesLbl: 'Moves (manual)',
+    btnEditor: '✎ Open Editor',
+    btnReset: '↺ Reset to start',
+    btnRandom: '⚄ Random lock',
+    btnDemo: '⚑ Load demo',
+    helpSummary: 'Rules &amp; model',
+    helpBody: `<p>Each layer has <b>7 holes</b>; the goal is hole&nbsp;4 for <b>all</b> layers. Each move turns <b>one</b> layer by one hole. <b>Coupled</b> layers are pulled along — with <i>same</i> direction the same way, with <i>opposite</i> direction the other way.</p>
+      <p>Couplings are <b>directed</b> (1→3 does not mean 3→1) and <b>1:n</b>. There is <b>no cascade</b>: if layer&nbsp;1 pulls layer&nbsp;3 along, layer&nbsp;3's own couplings do <i>not</i> trigger additionally.</p>
+      <p>Edges <b>block</b> (no wrap-around). If a pulled layer would hit the edge, the <b>entire move is locked</b> — nothing moves at all. So the edge can't be exploited to decouple layers.</p>`,
+    solverTitle: 'Solver',
+    solverSub: 'Breadth-first search for the shortest flawless solution.',
+    btnSolve: '⚙ Compute solution',
+    editorTitle: 'Editor',
+    editorSub: 'Rebuild your own lock. Changes are applied and saved immediately.',
+    layersLbl: 'Number of layers',
+    posLbl: 'Start positions (hole 1–7)',
+    coupleLbl: 'Add coupling',
+    signSame: 'same →→',
+    signOpp: 'opposite →←',
+    btnDone: '✓ Done',
+    closeTitle: 'Close (Esc)',
+    nudgeLeft: 'turn left',
+    nudgeRight: 'turn right',
+    layer: n => `Layer ${n}`,
+    hole: n => `Hole ${n}`,
+    chip: (to, same) => `pulls <b>L${to}</b> <span class="ar">${same ? '(same →→)' : '(opposite →←)'}</span>`,
+    cpDesc: (from, to, same) => `L${from} → <b>L${to}</b> &nbsp;${same ? '(same)' : '(opposite)'}`,
+    noCouples: 'No couplings yet — the layers are independent.',
+    selfCouple: 'A layer cannot couple to itself.',
+    vIdle: 'Not computed yet.',
+    vLimit: 'Search space too large (limit reached). Reduce layers or couplings.',
+    vNone: 'No solution — this lock cannot be fully picked.',
+    vAlready: 'Already solved — all layers sit on hole 4.',
+    vSolved: (n, ms) => `Solved in ${n} moves · 0 mistakes · ${ms} ms`,
+    play: '▶ Play',
+    pause: '⏸ Pause',
+    moveLeft: '◀ left',
+    moveRight: '▶ right',
+  },
+};
+
+let lang = 'de';
+try { const l = localStorage.getItem(LANG_KEY); if (l === 'en' || l === 'de') lang = l; } catch (e) { /* egal */ }
+
+function t(key, ...args){
+  const v = T[lang][key];
+  return typeof v === 'function' ? v(...args) : v;
+}
+
+/* Statische Texte (data-i18n) austauschen + Umschalter/Attribute aktualisieren */
+function applyI18n(){
+  document.documentElement.lang = lang;
+  document.querySelectorAll('[data-i18n]').forEach(el => { el.innerHTML = t(el.dataset.i18n); });
+  document.getElementById('btnEditorClose').title = t('closeTitle');
+  document.querySelectorAll('#langSwitch button').forEach(b =>
+    b.classList.toggle('sel', b.dataset.lang === lang));
+}
+
+function setLang(l){
+  if (l === lang) return;
+  lang = l;
+  try { localStorage.setItem(LANG_KEY, l); } catch (e) { /* egal */ }
+  applyI18n();
+  renderAll();
+  // laufende Lösung/Urteil in neuer Sprache nachziehen
+  if (lastVerdict) flashVerdict(lastVerdict.key, lastVerdict.cls, ...lastVerdict.args);
+  if (solution && solution.length){ renderSteps(); updatePlayPos(); }
+  const pb = document.getElementById('pPlay');
+  if (pb) pb.textContent = playTimer ? t('pause') : t('play');
+}
+
+let N = 3;
+let start = [0, 0, 0];
+let couples = [];
+let play = start.slice();
+let manualMoves = 0;
+
+/* ── Solver-Wiedergabe ── */
+let solution = null;      // Array von {layer, dir}
+let solveBaseStart = null;// Startzustand, zu dem die Lösung gehört
+let stepIndex = 0;        // wie viele Schritte abgespielt
+let playTimer = null;
+let lastVerdict = null;   // {key, cls, args} — fürs Umschalten der Sprache
+
+/* ════════════════════ KERN-MECHANIK ════════════════════
+   Wendet einen Zug auf einen Zustand an.
+   Gibt den Folgezustand zurück oder null, wenn der Zug ungültig ist
+   (aktive Schicht steht am Rand und kann nicht in diese Richtung).      */
+function applyMove(state, layer, dir){
+  const np = state[layer] + dir;
+  if (np < 0 || np > HOLES - 1) return null;   // aktive Schicht am Rand → Zug gesperrt
+  const next = state.slice();
+  next[layer] = np;
+  // gekoppelte Schichten direkt mitziehen (keine Kaskade), aus Originalzustand gelesen.
+  // WICHTIG: Würde EINE mitgezogene Schicht an den Rand stoßen, ist der GANZE Zug
+  // ungültig – es bewegt sich dann gar nichts. (Kein Clamping; sonst wäre es zu leicht.)
+  for (const c of couples){
+    if (c.from !== layer) continue;
+    if (c.to === layer) continue;              // Selbstbezug ignorieren
+    const t = state[c.to] + dir * c.sign;
+    if (t < 0 || t > HOLES - 1) return null;   // mitgezogene Schicht blockiert → Zug gesperrt
+    next[c.to] = t;
+  }
+  return next;
+}
+
+function isSolved(state){ return state.every(p => p === TARGET); }
+
+/* ════════════════════ BFS-SOLVER ════════════════════ */
+function solve(initial){
+  if (isSolved(initial)) return [];
+  const key = s => s.join(',');
+  const startKey = key(initial);
+  const prev = new Map();          // stateKey -> { pkey, move }
+  prev.set(startKey, null);
+  let frontier = [initial];
+  let explored = 0;
+
+  while (frontier.length){
+    const nextFrontier = [];
+    for (const state of frontier){
+      for (let L = 0; L < N; L++){
+        for (const dir of [-1, 1]){
+          const ns = applyMove(state, L, dir);
+          if (!ns) continue;
+          const nk = key(ns);
+          if (prev.has(nk)) continue;
+          prev.set(nk, { pkey: key(state), move: { layer: L, dir } });
+          if (isSolved(ns)){
+            // Pfad rekonstruieren
+            const path = [];
+            let cur = nk;
+            while (prev.get(cur)){
+              const rec = prev.get(cur);
+              path.push(rec.move);
+              cur = rec.pkey;
+            }
+            return path.reverse();
+          }
+          nextFrontier.push(ns);
+          explored++;
+          if (explored > MAX_STATES) return undefined; // Limit → unbekannt
+        }
+      }
+    }
+    frontier = nextFrontier;
+  }
+  return null; // erschöpft → keine Lösung
+}
+
+/* ════════════════════ RENDERING: SCHLOSS ════════════════════ */
+const lockArea = document.getElementById('lockArea');
+
+function outgoing(layer){ return couples.filter(c => c.from === layer); }
+
+function renderLock(){
+  lockArea.innerHTML = '';
+  const correct = play.reduce((a,p)=> a + (p === TARGET ? 1 : 0), 0);
+
+  for (let L = 0; L < N; L++){
+    const row = document.createElement('div');
+    row.className = 'layer' + (play[L] === TARGET ? ' solved' : '');
+    row.dataset.layer = L;
+
+    // Label
+    const lbl = document.createElement('div');
+    lbl.className = 'lbl';
+    lbl.innerHTML = `${t('layer', L+1)}<small>${t('hole', play[L]+1)}</small>`;
+    row.appendChild(lbl);
+
+    // Track
+    const track = document.createElement('div');
+    track.className = 'track';
+    const rail = document.createElement('div'); rail.className = 'rail'; track.appendChild(rail);
+    for (let h = 0; h < HOLES; h++){
+      const hole = document.createElement('div');
+      hole.className = 'hole'
+        + (h === TARGET ? ' target' : '')
+        + (h === play[L] ? ' cur' : '');
+      track.appendChild(hole);
+    }
+    row.appendChild(track);
+
+    // Steuerung links/rechts
+    const ctrls = document.createElement('div');
+    ctrls.className = 'ctrls';
+    const left = document.createElement('button');
+    left.className = 'nudge'; left.textContent = '◀'; left.title = t('nudgeLeft');
+    left.disabled = applyMove(play, L, -1) === null;
+    left.onclick = () => manualMove(L, -1);
+    const right = document.createElement('button');
+    right.className = 'nudge'; right.textContent = '▶'; right.title = t('nudgeRight');
+    right.disabled = applyMove(play, L, +1) === null;
+    right.onclick = () => manualMove(L, +1);
+    ctrls.appendChild(left); ctrls.appendChild(right);
+    row.appendChild(ctrls);
+
+    // Kopplungs-Chips
+    const out = outgoing(L);
+    if (out.length){
+      const cp = document.createElement('div');
+      cp.className = 'couples';
+      for (const c of out){
+        const chip = document.createElement('span');
+        chip.className = 'chip' + (c.sign < 0 ? ' opp' : '');
+        chip.innerHTML = t('chip', c.to+1, c.sign > 0);
+        cp.appendChild(chip);
+      }
+      row.appendChild(cp);
+    }
+
+    lockArea.appendChild(row);
+  }
+
+  // Status
+  document.getElementById('stCorrect').textContent = `${correct} / ${N}`;
+  document.getElementById('stMoves').textContent = manualMoves;
+  const stEl = document.getElementById('stCorrect');
+  stEl.className = 'v' + (correct === N ? ' good' : '');
+}
+
+/* ── Manuelles Bewegen mit kurzer Hervorhebung der mitgezogenen Schichten ── */
+function manualMove(layer, dir){
+  const ns = applyMove(play, layer, dir);
+  if (!ns) return;
+  play = ns;
+  manualMoves++;
+  renderLock();
+  // visuelles Feedback: aktive + mitgezogene kurz markieren
+  const rows = lockArea.querySelectorAll('.layer');
+  if (rows[layer]) rows[layer].classList.add('active');
+  for (const c of outgoing(layer)){ if (rows[c.to] && c.to!==layer) rows[c.to].classList.add('pulled'); }
+  setTimeout(() => rows.forEach(r => r.classList.remove('active','pulled')), 320);
+}
+
+/* ════════════════════ EDITOR ════════════════════ */
+function clampN(n){ return Math.max(1, Math.min(MAX_LAYERS, n)); }
+
+function setLayerCount(n){
+  n = clampN(n);
+  // Arrays anpassen
+  if (n > N){ for (let i=N;i<n;i++) start.push(TARGET); }
+  else { start = start.slice(0, n); }
+  // ungültige Kopplungen entfernen
+  couples = couples.filter(c => c.from < n && c.to < n);
+  N = n;
+  play = start.slice();
+  manualMoves = 0;
+  clearSolution();
+  renderAll();
+}
+
+function renderPosEditor(){
+  const box = document.getElementById('posEditor');
+  box.innerHTML = '';
+  for (let L=0; L<N; L++){
+    const row = document.createElement('div'); row.className = 'editrow';
+    const name = document.createElement('div'); name.className='name'; name.textContent = `S${L+1}`;
+    const set = document.createElement('div'); set.className='posset';
+    for (let h=0;h<HOLES;h++){
+      const b = document.createElement('button');
+      b.textContent = h+1;
+      if (h === start[L]) b.classList.add('sel');
+      if (h === TARGET) b.classList.add('tgt');
+      b.onclick = () => { start[L] = h; play = start.slice(); manualMoves=0; clearSolution(); renderAll(); };
+      set.appendChild(b);
+    }
+    row.appendChild(name); row.appendChild(set);
+    box.appendChild(row);
+  }
+}
+
+function fillSelect(sel){
+  sel.innerHTML = '';
+  for (let L=0;L<N;L++){ const o=document.createElement('option'); o.value=L; o.textContent=t('layer', L+1); sel.appendChild(o); }
+}
+
+function renderCoupleBuilder(){
+  fillSelect(document.getElementById('cpFrom'));
+  fillSelect(document.getElementById('cpTo'));
+  const list = document.getElementById('cpList');
+  list.innerHTML = '';
+  if (!couples.length){
+    const e = document.createElement('div'); e.className='empty'; e.textContent=t('noCouples');
+    list.appendChild(e); return;
+  }
+  couples.forEach((c, idx) => {
+    const item = document.createElement('div');
+    item.className = 'cpitem' + (c.sign<0?' opp':'');
+    const d = document.createElement('div'); d.className='desc';
+    d.innerHTML = t('cpDesc', c.from+1, c.to+1, c.sign > 0);
+    const x = document.createElement('button'); x.className='x'; x.textContent='✕';
+    x.onclick = () => { couples.splice(idx,1); clearSolution(); renderAll(); };
+    item.appendChild(d); item.appendChild(x);
+    list.appendChild(item);
+  });
+}
+
+function addCouple(){
+  const from = +document.getElementById('cpFrom').value;
+  const to   = +document.getElementById('cpTo').value;
+  const sign = +document.getElementById('cpSign').value;
+  if (from === to){ flashVerdict('selfCouple', 'no'); return; }
+  // Duplikat (from,to) ersetzen statt doppeln
+  const existing = couples.findIndex(c => c.from===from && c.to===to);
+  if (existing >= 0) couples[existing].sign = sign;
+  else couples.push({ from, to, sign });
+  clearSolution(); renderAll();
+}
+
+/* ════════════════════ SOLVER-UI ════════════════════ */
+function clearSolution(){
+  solution = null; solveBaseStart = null; stepIndex = 0;
+  stopPlay();
+  document.getElementById('playbar').style.display = 'none';
+  flashVerdict('vIdle', 'idle');
+  document.getElementById('steps').innerHTML = '';
+}
+
+/* key + args statt fertigem Text, damit der Sprachwechsel das Urteil neu rendern kann */
+function flashVerdict(key, cls, ...args){
+  lastVerdict = { key, cls, args };
+  const v = document.getElementById('verdict');
+  v.className = 'verdict ' + cls; v.textContent = t(key, ...args);
+}
+
+function runSolve(){
+  // immer von den Startwerten lösen (sauberer, reproduzierbarer Pfad)
+  play = start.slice(); manualMoves = 0;
+  const base = start.slice();
+  const t0 = performance.now();
+  const res = solve(base);
+  const dt = Math.round(performance.now() - t0);
+
+  if (res === undefined){
+    flashVerdict('vLimit', 'no');
+    document.getElementById('steps').innerHTML = '';
+    document.getElementById('playbar').style.display = 'none';
+    renderLock(); return;
+  }
+  if (res === null){
+    flashVerdict('vNone', 'no');
+    document.getElementById('steps').innerHTML = '';
+    document.getElementById('playbar').style.display = 'none';
+    renderLock(); return;
+  }
+
+  solution = res;
+  solveBaseStart = base;
+  stepIndex = 0;
+
+  if (res.length === 0){
+    flashVerdict('vAlready', 'ok');
+    document.getElementById('steps').innerHTML = '';
+    document.getElementById('playbar').style.display = 'none';
+    renderLock(); return;
+  }
+
+  flashVerdict('vSolved', 'ok', res.length, dt);
+  renderSteps();
+  document.getElementById('playbar').style.display = 'flex';
+  updatePlayPos();
+  renderLock();
+}
+
+function moveLabel(m){ return `<b>${lang==='de'?'S':'L'}${m.layer+1}</b> ${m.dir>0?t('moveRight'):t('moveLeft')}`; }
+
+function renderSteps(){
+  const box = document.getElementById('steps');
+  box.innerHTML = '';
+  solution.forEach((m, i) => {
+    const el = document.createElement('div');
+    el.className = 'step' + (i < stepIndex ? ' done' : '') + (i === stepIndex ? ' now' : '');
+    el.innerHTML = `<span class="i">${i+1}.</span> ${moveLabel(m)}`;
+    el.onclick = () => seekTo(i);     // Klick = bis zu diesem Schritt vorspringen
+    box.appendChild(el);
+  });
+}
+
+/* Spielt Lösung bis Schritt-Index (exklusiv vor dem geklickten) ab und führt ihn aus */
+function recomputePlayTo(k){
+  let s = solveBaseStart.slice();
+  for (let i=0;i<k;i++){ s = applyMove(s, solution[i].layer, solution[i].dir); }
+  play = s;
+}
+
+function highlightMove(m){
+  const rows = lockArea.querySelectorAll('.layer');
+  if (rows[m.layer]) rows[m.layer].classList.add('active');
+  for (const c of outgoing(m.layer)){ if (rows[c.to] && c.to!==m.layer) rows[c.to].classList.add('pulled'); }
+  setTimeout(()=> rows.forEach(r=>r.classList.remove('active','pulled')), 360);
+}
+
+function stepForward(){
+  if (!solution || stepIndex >= solution.length) return;
+  const m = solution[stepIndex];
+  recomputePlayTo(stepIndex + 1);
+  stepIndex++;
+  renderLock(); highlightMove(m); renderSteps(); updatePlayPos();
+  if (stepIndex >= solution.length) stopPlay();
+}
+function stepBack(){
+  if (!solution || stepIndex <= 0) return;
+  stepIndex--;
+  recomputePlayTo(stepIndex);
+  renderLock(); renderSteps(); updatePlayPos();
+}
+function seekTo(i){
+  if (!solution) return;
+  stepIndex = Math.max(0, Math.min(solution.length, i+1));
+  recomputePlayTo(stepIndex);
+  const m = solution[i];
+  renderLock(); if (m) highlightMove(m); renderSteps(); updatePlayPos();
+}
+function updatePlayPos(){
+  document.getElementById('pPos').textContent = `${stepIndex} / ${solution ? solution.length : 0}`;
+}
+function startPlay(){
+  if (!solution) return;
+  if (stepIndex >= solution.length){ // Neustart
+    stepIndex = 0; recomputePlayTo(0); renderLock(); renderSteps(); updatePlayPos();
+  }
+  document.getElementById('pPlay').textContent = t('pause');
+  playTimer = setInterval(() => {
+    if (stepIndex >= solution.length){ stopPlay(); return; }
+    stepForward();
+  }, 650);
+}
+function stopPlay(){
+  if (playTimer){ clearInterval(playTimer); playTimer = null; }
+  const b = document.getElementById('pPlay'); if (b) b.textContent = t('play');
+}
+function togglePlay(){ playTimer ? stopPlay() : startPlay(); }
+
+/* ════════════════════ ZUFALLSSCHLOSS ════════════════════ */
+function randomLock(){
+  N = 2 + Math.floor(Math.random()*3);          // 2..4 Schichten
+  start = []; for (let i=0;i<N;i++) start.push(Math.floor(Math.random()*HOLES));
+  couples = [];
+  const edgeCount = Math.floor(Math.random()*(N));   // 0..N-1 Kanten
+  for (let e=0;e<edgeCount;e++){
+    const from = Math.floor(Math.random()*N);
+    let to = Math.floor(Math.random()*N);
+    if (to === from) to = (to+1)%N;
+    const sign = Math.random()<0.5 ? -1 : 1;
+    if (!couples.some(c=>c.from===from&&c.to===to)) couples.push({from,to,sign});
+  }
+  play = start.slice(); manualMoves = 0;
+  clearSolution(); renderAll();
+}
+
+/* ════════════════════ PERSISTENZ (localStorage) ════════════════════
+   Es wird ausschließlich die KONFIGURATION gespeichert (Schichtanzahl,
+   Startpositionen, Kopplungen) – nicht die flüchtige Spielposition.
+   Alle Zugriffe sind gekapselt, damit die App auch ohne verfügbaren
+   Speicher (z. B. in einer Sandbox-Vorschau) sauber weiterläuft.            */
+const STORAGE_KEY = 'schloesserknacken-config-v1';
+
+function saveState(){
+  try {
+    const data = JSON.stringify({ N, start, couples });
+    localStorage.setItem(STORAGE_KEY, data);
+  } catch (e) { /* Speicher nicht verfügbar → ignorieren */ }
+}
+
+function loadState(){
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return false;
+    const d = JSON.parse(raw);
+    // defensiv validieren
+    if (typeof d.N !== 'number' || d.N < 1 || d.N > MAX_LAYERS) return false;
+    if (!Array.isArray(d.start) || d.start.length !== d.N) return false;
+    if (!d.start.every(p => Number.isInteger(p) && p >= 0 && p < HOLES)) return false;
+    if (!Array.isArray(d.couples)) return false;
+    const ok = d.couples.every(c =>
+      c && Number.isInteger(c.from) && Number.isInteger(c.to) &&
+      c.from >= 0 && c.from < d.N && c.to >= 0 && c.to < d.N &&
+      (c.sign === 1 || c.sign === -1));
+    if (!ok) return false;
+    N = d.N;
+    start = d.start.slice();
+    couples = d.couples.map(c => ({ from: c.from, to: c.to, sign: c.sign }));
+    play = start.slice();
+    manualMoves = 0;
+    return true;
+  } catch (e) { return false; }
+}
+
+/* ════════════════════ RENDER-ALL ════════════════════ */
+function renderAll(){
+  document.getElementById('layVal').textContent = N;
+  renderPosEditor();
+  renderCoupleBuilder();
+  renderLock();
+  saveState();   // jede Konfig-Änderung wird persistiert
+}
+
+/* ════════════════════ EVENTS ════════════════════ */
+document.getElementById('layPlus').onclick  = () => setLayerCount(N+1);
+document.getElementById('layMinus').onclick = () => setLayerCount(N-1);
+document.getElementById('cpAdd').onclick    = addCouple;
+document.getElementById('btnSolve').onclick = runSolve;
+document.getElementById('btnResetPlay').onclick = () => { play = start.slice(); manualMoves=0; clearSolution(); renderLock(); };
+document.getElementById('btnRandom').onclick = randomLock;
+document.getElementById('btnDemo').onclick = () => { loadDemo(); clearSolution(); renderAll(); };
+document.querySelectorAll('#langSwitch button').forEach(b => { b.onclick = () => setLang(b.dataset.lang); });
+
+/* ── Editor-Popup öffnen/schließen ── */
+const editorModal = document.getElementById('editorModal');
+function openEditor(){ editorModal.classList.add('open'); editorModal.setAttribute('aria-hidden','false'); }
+function closeEditor(){ editorModal.classList.remove('open'); editorModal.setAttribute('aria-hidden','true'); }
+document.getElementById('btnEditor').onclick = openEditor;
+document.getElementById('btnEditorClose').onclick = closeEditor;
+document.getElementById('btnEditorDone').onclick = closeEditor;
+editorModal.addEventListener('click', e => { if (e.target === editorModal) closeEditor(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && editorModal.classList.contains('open')) closeEditor(); });
+document.getElementById('pNext').onclick = () => { stopPlay(); stepForward(); };
+document.getElementById('pPrev').onclick = () => { stopPlay(); stepBack(); };
+document.getElementById('pPlay').onclick = togglePlay;
+
+/* ════════════════════ START-DEMO ════════════════════
+   Beispiel passend zur Beschreibung:
+   S1 → S3 (entgegengesetzt), S3 → S2 (gleich) und S3 → S5 (entgegengesetzt).
+   5 Schichten, leicht verstellt.                                          */
+function loadDemo(){
+  N = 5;
+  start = [1, 5, 2, 4, 0];               // Loch 2,6,3,5,1
+  couples = [
+    { from:0, to:2, sign:-1 },           // S1 → S3 entgegengesetzt
+    { from:2, to:1, sign: 1 },           // S3 → S2 gleich
+    { from:2, to:4, sign:-1 },           // S3 → S5 entgegengesetzt
+  ];
+  play = start.slice(); manualMoves = 0;
+}
+
+// Gespeicherte Konfiguration wiederherstellen; sonst Demo laden.
+if (!loadState()) loadDemo();
+applyI18n();
+renderAll();
+</script>
+<!-- GoatCounter — privater, cookiefreier Besucherzähler (zählt localhost/file:// nicht mit).
+     Code "mszkb" ggf. an den eigenen GoatCounter-Account anpassen: https://www.goatcounter.com -->
+<script data-goatcounter="https://mszkb.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+</body>
+</html>
